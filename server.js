@@ -184,7 +184,7 @@ const TOOLS = [
       '画像・PDFなどのファイルをChatworkに送るための、30分だけ使える送信用リンクを作る（このツール自体は何も送信しない）。' +
       'チャットに添付された画像や、Mac・スマホにあるファイルを送りたいときは、chatwork_upload_file ではなくこれを使う。' +
       '返ってきた page_url をユーザーに渡すと、ユーザーがそのページでファイルを選んで送信ボタンを押す（複数ファイル可、本文は最初のファイルに付く）。' +
-      'シェルが使える環境（Claude Codeなど）では、返ってきた curl の例でローカルのファイルを直接送れるが、その場合は事前に「本文・ファイル名・投稿先ルーム名」をユーザーに見せて了承を得てから実行すること。',
+      'シェルが使える環境（Claude Codeなど）では、返ってきた curl の例でローカルのファイルを直接送れる（リンク作成時の message は最初の1件に自動で付くので、本文を別に投稿しない）が、その場合は事前に「本文・ファイル名・投稿先ルーム名」をユーザーに見せて了承を得てから実行すること。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -293,7 +293,8 @@ async function call(name, a, ctx) {
         expires: jst(Math.floor(Date.now() / 1000) + LINK_TTL) + '（日本時間）',
         page_url: url,
         note: 'page_url をユーザーに渡す。ユーザーがページでファイルを選んで送信する。リンクは期限まで何回でも使えるので、他人に見せないよう伝える。',
-        curl_example: "curl -sS --data-binary @'/path/to/file.pdf' -H 'X-Filename: <URLエンコードしたファイル名>' -H 'X-Message: <URLエンコードした本文（任意・最初の1件だけ）>' '" + url + "'"
+        curl_example: "curl -sS --data-binary @'/path/to/file.pdf' -H 'X-Filename: <URLエンコードしたファイル名>' '" + url + "'",
+        curl_note: 'message はリンクに入っているので、curl で送ると最初の1件に自動で付く（別メッセージで送り直さない）。本文を変えたいときだけ X-Message ヘッダー（URLエンコード）を付ける。空の X-Message を付けると本文なし。'
       }, null, 1);
     }
     case 'chatwork_rooms': {
@@ -451,7 +452,7 @@ async function handle(msg, ctx) {
       return { jsonrpc: '2.0', id, result: {
         protocolVersion: SUPPORTED.includes(v) ? v : SUPPORTED[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'chatwork', version: '2.1.0' }
+        serverInfo: { name: 'chatwork', version: '2.1.1' }
       } };
     }
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
@@ -541,8 +542,7 @@ go.onclick=async()=>{
   if(!confirm(files.length+'件を送信します。よろしいですか？'))return;
   go.disabled=true;let msg=document.getElementById('msg').value;
   for(const f of files){
-    const h={'X-Filename':encodeURIComponent(f.name)};
-    if(msg.trim()){h['X-Message']=encodeURIComponent(msg);}
+    const h={'X-Filename':encodeURIComponent(f.name),'X-Message':encodeURIComponent(msg.trim()?msg:'')};
     try{const r=await fetch(location.pathname,{method:'POST',headers:h,body:f});const j=await r.json();
       if(r.ok){line('✓ '+f.name+' を送信しました','ok');msg='';}else line('✗ '+f.name+'：'+(j.error||r.status),'ng');}
     catch(e){line('✗ '+f.name+'：通信エラー','ng');}
@@ -559,6 +559,9 @@ function sendHtml(res, status, html) {
 
 const decodeHeader = v => { try { return decodeURIComponent(String(v || '')); } catch (e) { return String(v || ''); } };
 
+const usedDefaultMsg = new Map(); // token -> 期限（本文を付け済みのリンク）
+setInterval(() => { const now = Date.now() / 1000; for (const [k, e] of usedDefaultMsg) if (e < now) usedDefaultMsg.delete(k); }, 10 * 60 * 1000).unref();
+
 async function handleUpload(req, res, tok) {
   const d = readLinkToken(tok);
   if (req.method === 'GET') {
@@ -573,7 +576,11 @@ async function handleUpload(req, res, tok) {
   const buf = await readBody(req, MAX_UPLOAD_BYTES);
   if (buf === null) return reply(res, 413, { error: 'ファイルが大きすぎます（Chatworkの上限は約10MB）' });
   const name = safeName(decodeHeader(req.headers['x-filename']) || 'file');
-  const message = decodeHeader(req.headers['x-message']);
+  // X-Message があればそれを使う（空なら本文なし）。無ければリンク作成時の本文を、そのリンクで最初の1件にだけ付ける
+  let message;
+  if (req.headers['x-message'] !== undefined) message = decodeHeader(req.headers['x-message']);
+  else if (d.m && !usedDefaultMsg.has(tok)) { message = d.m; usedDefaultMsg.set(tok, d.e); }
+  else message = '';
   try {
     const r = await postFile(d.r, buf, name, message);
     console.log('upload-link: posted file to room ' + d.r);
