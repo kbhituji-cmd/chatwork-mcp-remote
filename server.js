@@ -222,6 +222,14 @@ const TOOLS = [
 const MAX_INLINE_IMAGE = 5 * 1024 * 1024; // これを超える画像はURLで返す
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024 - 64 * 1024; // Chatwork はリクエスト全体 10MB 超を 413 で拒否する
 const IMAGE_MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+const UPLOAD_MIME = Object.assign({}, IMAGE_MIME, {
+  heic: 'image/heic', heif: 'image/heif', bmp: 'image/bmp', svg: 'image/svg+xml', tif: 'image/tiff', tiff: 'image/tiff',
+  pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv', zip: 'application/zip',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xls: 'application/vnd.ms-excel',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', doc: 'application/msword',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', ppt: 'application/vnd.ms-powerpoint',
+  mp4: 'video/mp4', mov: 'video/quicktime', mp3: 'audio/mpeg', m4a: 'audio/mp4'
+});
 const humanSize = n => (n >= 1048576 ? (n / 1048576).toFixed(1) + 'MB' : n >= 1024 ? (n / 1024).toFixed(1) + 'KB' : n + 'B');
 
 function safeName(name) {
@@ -252,7 +260,9 @@ async function postFile(roomId, buf, name, message) {
   if (buf.length > MAX_UPLOAD_BYTES) throw new Error('送信しませんでした: 「' + name + '」は ' + humanSize(buf.length) + ' で、Chatworkのアップロード上限（約10MB）を超えています。');
   const room = await api('GET', '/rooms/' + roomId);
   const fd = new FormData();
-  fd.append('file', new Blob([buf]), name);
+  // ファイルの種類を付ける（付けないと Chatwork が画像として扱わず、サムネイルが出ない）
+  const type = UPLOAD_MIME[path.extname(name).slice(1).toLowerCase()] || 'application/octet-stream';
+  fd.append('file', new Blob([buf], { type }), name);
   if (message && String(message).trim()) fd.append('message', String(message));
   const r = await api('POST', '/rooms/' + roomId + '/files', null, fd);
   return { room: room.name, file_id: r.file_id, text: '「' + room.name + '」(room_id=' + roomId + ') に「' + name + '」(' + humanSize(buf.length) + ') を投稿しました。file_id=' + r.file_id };
@@ -452,7 +462,7 @@ async function handle(msg, ctx) {
       return { jsonrpc: '2.0', id, result: {
         protocolVersion: SUPPORTED.includes(v) ? v : SUPPORTED[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'chatwork', version: '2.1.1' }
+        serverInfo: { name: 'chatwork', version: '2.1.2' }
       } };
     }
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
