@@ -1,0 +1,9 @@
+{
+  "name": "chatwork-mcp-remote",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Chatwork MCP server (Streamable HTTP) for Cloud Run",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" }
+}
