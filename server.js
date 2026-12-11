@@ -590,7 +590,7 @@ async function handleUpload(req, res, tok) {
 
 const server = http.createServer((req, res) => {
   const p = (req.url || '/').split('?')[0];
-  if (p === '/healthz') return reply(res, 200, { ok: true });
+  if (p === '/health' || p === '/healthz') return reply(res, 200, { ok: true });
   if (p.startsWith('/u/')) return handleUpload(req, res, p.slice(3)).catch(e => reply(res, 500, { error: scrub(e.message) }));
   if (!pathOk(p)) return reply(res, 404, { error: 'not found' });
   if (req.method === 'GET' || req.method === 'DELETE') return reply(res, 405, undefined, { Allow: 'POST' });
