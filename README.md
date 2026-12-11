@@ -17,6 +17,7 @@ Mac用のローカルMCP（`terao-mac-kihon` の `chatwork`）をクラウド版
 | chatwork_post_mychat | マイチャットへ投稿 |
 | chatwork_post_message | ルームへ投稿（了承後のみ） |
 | chatwork_upload_link | 画像・PDFなどを送るための送信用リンク（30分有効）を作る。ページでファイルを選んで送信。Claude Codeからは curl で直接送れる |
+| chatwork_upload_start / chatwork_upload_finish | Claude Duet など run.app に届かない環境用。Cloud Storage にファイルを置いてから投稿する（`UPLOAD_BUCKET` 設定時のみ表示） |
 | chatwork_upload_file | ファイル添付投稿（了承後のみ。https URL か base64 で渡す。小さいファイル向け） |
 
 ### ローカル版との違い
@@ -79,6 +80,31 @@ echo "$(gcloud run services describe chatwork-mcp --region asia-northeast1 --for
 ```
 
 `--max-instances 1` は、Chatwork APIの「1秒に1回」の間隔をサーバー内で守るため。
+
+## Duet 用の受け渡し置き場（Cloud Storage）
+Duet の作業環境は run.app に接続できないが storage.googleapis.com には接続できるため、
+`chatwork_upload_start` でアップロード先（resumable upload のセッションURL）を作り、Duet が curl で置いたファイルを
+`chatwork_upload_finish` でサーバーが取り出して Chatwork に投稿し、置き場から消す。置き忘れは1日で自動削除。
+
+```bash
+B=gen-lang-client-0099523276-chatwork-upload
+```
+
+```bash
+gcloud storage buckets create gs://$B --location=asia-northeast1 --uniform-bucket-level-access --public-access-prevention
+```
+
+```bash
+echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":1}}]}' > /tmp/lc.json && gcloud storage buckets update gs://$B --lifecycle-file=/tmp/lc.json
+```
+
+```bash
+PN=$(gcloud projects describe $(gcloud config get-value project) --format='value(projectNumber)'); gcloud storage buckets add-iam-policy-binding gs://$B --member="serviceAccount:${PN}-compute@developer.gserviceaccount.com" --role=roles/storage.objectAdmin
+```
+
+```bash
+cd ~/chatwork-mcp-remote && git pull && gcloud run deploy chatwork-mcp --source . --region asia-northeast1 --update-env-vars UPLOAD_BUCKET=$B
+```
 
 ## コネクタ登録
 claude.ai → 設定 → コネクタ → カスタムコネクタを追加 → 上のURLを貼る。

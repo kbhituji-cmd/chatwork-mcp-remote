@@ -18,6 +18,9 @@ const BASE = process.env.CHATWORK_API_BASE || 'https://api.chatwork.com/v2'; // 
 const TOKEN = (process.env.CHATWORK_API_TOKEN || '').trim();
 const SECRET = (process.env.MCP_SECRET || '').trim();
 const PORT = Number(process.env.PORT) || 8080;
+const UPLOAD_BUCKET = (process.env.UPLOAD_BUCKET || '').trim(); // Duet など run.app に届かない環境用の受け渡し置き場（Cloud Storage）
+const GCS = process.env.GCS_BASE || 'https://storage.googleapis.com'; // テスト用に差し替え可
+const METADATA_TOKEN_URL = process.env.METADATA_TOKEN_URL || 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
 
 if (!TOKEN) { console.error('CHATWORK_API_TOKEN がありません'); process.exit(1); }
 if (SECRET.length < 32) { console.error('MCP_SECRET がないか短すぎます（32文字以上）'); process.exit(1); }
@@ -182,7 +185,7 @@ const TOOLS = [
     name: 'chatwork_upload_link',
     description:
       '画像・PDFなどのファイルをChatworkに送るための、30分だけ使える送信用リンクを作る（このツール自体は何も送信しない）。' +
-      'チャットに添付された画像や、Mac・スマホにあるファイルを送りたいときは、chatwork_upload_file ではなくこれを使う。' +
+      'チャットに添付された画像や、Mac・スマホにあるファイルを送りたいときは、chatwork_upload_file ではなくこれを使う。シェルから page_url（run.app）に接続できない環境（Claude Duet など）では chatwork_upload_start を使う。' +
       '返ってきた page_url をユーザーに渡すと、ユーザーがそのページでファイルを選んで送信ボタンを押す（複数ファイル可、本文は最初のファイルに付く）。' +
       'シェルが使える環境（Claude Codeなど）では、返ってきた curl の例でローカルのファイルを直接送れる（リンク作成時の message は最初の1件に自動で付くので、本文を別に投稿しない）が、その場合は事前に「本文・ファイル名・投稿先ルーム名」をユーザーに見せて了承を得てから実行すること。',
     inputSchema: {
@@ -194,6 +197,38 @@ const TOOLS = [
       required: ['room_id']
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+  },
+  {
+    name: 'chatwork_upload_start',
+    description:
+      'シェルは使えるが chatwork_upload_link のURL（run.app）に接続できない環境（Claude Duet など）で、ファイルを送るための手順1。' +
+      'Google Cloud Storage（storage.googleapis.com）に1ファイル用のアップロード先を作り、upload_url と finish_id を返す（このツール自体は何も送信しない）。' +
+      '手順2: シェルで  curl -sS -X PUT --upload-file <ファイルのパス> "<upload_url>"  を実行してファイルを置く。' +
+      '手順3: chatwork_upload_finish に finish_id を渡すと、Chatworkに投稿される。' +
+      'ファイルが複数あるときは1ファイルずつこの手順を繰り返す（message は最初の1件にだけ付ける）。base64 は使わない。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        room_id: RID,
+        filename: { type: 'string', description: 'Chatworkに表示するファイル名（拡張子つき）' },
+        message: { type: 'string', description: '添付と一緒に送る本文（任意。ユーザーが了承した文面そのまま）' }
+      },
+      required: ['room_id', 'filename']
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+  },
+  {
+    name: 'chatwork_upload_finish',
+    description:
+      'chatwork_upload_start の手順3。アップロード先に置いたファイルを、指定ルームにファイル添付で投稿する（実行した瞬間に送信され、取り消せない）。' +
+      '必ず事前に「本文・ファイル名・投稿先ルーム名」をユーザーに見せて、了承を得てから呼ぶこと（ユーザーが送信先と内容を指定して送るよう頼んだ場合はその依頼を了承とみなしてよい）。' +
+      '投稿後、置き場のファイルは消える。',
+    inputSchema: {
+      type: 'object',
+      properties: { finish_id: { type: 'string', description: 'chatwork_upload_start が返した finish_id' } },
+      required: ['finish_id']
+    },
+    annotations: WR
   },
   {
     name: 'chatwork_upload_file',
@@ -287,12 +322,82 @@ function readLinkToken(tok) {
   return d;
 }
 
+// ---- Cloud Storage 経由の受け渡し（Duet 用）----
+const FINISH_KEY = crypto.createHash('sha256').update('upload-finish:' + SECRET).digest();
+function signData(key, obj) {
+  const payload = b64u(JSON.stringify(obj));
+  return payload + '.' + b64u(crypto.createHmac('sha256', key).update(payload).digest());
+}
+function readSigned(key, tok) {
+  const [payload, sig] = String(tok || '').split('.');
+  if (!payload || !sig) return null;
+  const want = crypto.createHmac('sha256', key).update(payload).digest();
+  const got = Buffer.from(sig, 'base64url');
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null;
+  try { return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')); } catch (e) { return null; }
+}
+
+let gToken = null, gTokenExp = 0;
+async function gcsToken() {
+  if (gToken && Date.now() < gTokenExp - 60000) return gToken;
+  const r = await fetch(METADATA_TOKEN_URL, { headers: { 'Metadata-Flavor': 'Google' }, signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error('Cloud Storage の認証に失敗しました（HTTP ' + r.status + '）。');
+  const j = await r.json();
+  gToken = j.access_token; gTokenExp = Date.now() + (j.expires_in || 300) * 1000;
+  return gToken;
+}
+async function gcs(method, url, opts) {
+  opts = opts || {};
+  return fetch(url, { method, headers: Object.assign({ Authorization: 'Bearer ' + (await gcsToken()) }, opts.headers || {}), body: opts.body, signal: AbortSignal.timeout(opts.timeout || 30000) });
+}
+const objUrl = o => GCS + '/storage/v1/b/' + encodeURIComponent(UPLOAD_BUCKET) + '/o/' + encodeURIComponent(o);
+
 const roomType = t =>({ my: 'マイチャット', direct: 'ダイレクト', group: 'グループ' }[t] || t);
 const needRoom = a => { if (!Number.isInteger(a.room_id)) throw new Error('room_id（整数）を指定してください。'); };
 
 async function call(name, a, ctx) {
   a = a || {};
   switch (name) {
+    case 'chatwork_upload_start': {
+      if (!UPLOAD_BUCKET) throw new Error('この機能は未設定です（UPLOAD_BUCKET がありません）。');
+      needRoom(a);
+      if (!a.filename || !String(a.filename).trim()) throw new Error('filename（拡張子つき）を指定してください。');
+      const name = safeName(a.filename);
+      const room = await api('GET', '/rooms/' + a.room_id);
+      const obj = 'up/' + crypto.randomBytes(16).toString('hex');
+      const r = await gcs('POST', GCS + '/upload/storage/v1/b/' + encodeURIComponent(UPLOAD_BUCKET) + '/o?uploadType=resumable&name=' + encodeURIComponent(obj),
+        { headers: { 'Content-Type': 'application/json; charset=UTF-8' }, body: '{}' });
+      const loc = r.headers.get('location');
+      if (!r.ok || !loc) throw new Error('アップロード先を作れませんでした（HTTP ' + r.status + '）。');
+      const exp = Math.floor(Date.now() / 1000) + LINK_TTL;
+      return JSON.stringify({
+        room: room.name, room_id: a.room_id, filename: name, expires: jst(exp) + '（日本時間）',
+        upload_url: loc,
+        step2: 'curl -sS -X PUT --upload-file <ファイルのパス> "<upload_url>"（10MBまで）',
+        finish_id: signData(FINISH_KEY, { r: a.room_id, m: a.message ? String(a.message) : '', n: name, o: obj, e: exp }),
+        step3: 'chatwork_upload_finish に finish_id を渡す'
+      }, null, 1);
+    }
+    case 'chatwork_upload_finish': {
+      if (!UPLOAD_BUCKET) throw new Error('この機能は未設定です（UPLOAD_BUCKET がありません）。');
+      const d = readSigned(FINISH_KEY, a.finish_id);
+      if (!d || !Number.isInteger(d.r) || !/^up\/[0-9a-f]{32}$/.test(d.o)) throw new Error('finish_id が正しくありません。');
+      if (!(d.e > Date.now() / 1000)) throw new Error('期限切れです。chatwork_upload_start からやり直してください。');
+      const meta = await gcs('GET', objUrl(d.o));
+      if (meta.status === 404) throw new Error('ファイルがまだ置かれていません。手順2の curl を実行してから呼んでください（実行済みなら、curl のエラーを確認）。');
+      if (!meta.ok) throw new Error('置いたファイルを確認できませんでした（HTTP ' + meta.status + '）。');
+      const size = Number((await meta.json()).size);
+      try {
+        if (!(size > 0)) throw new Error('空のファイルは送れません。');
+        if (size > MAX_UPLOAD_BYTES) throw new Error('送信しませんでした: ファイルが ' + humanSize(size) + ' で、Chatworkのアップロード上限（約10MB）を超えています。');
+        const got = await gcs('GET', objUrl(d.o) + '?alt=media', { timeout: 120000 });
+        if (!got.ok) throw new Error('置いたファイルを読めませんでした（HTTP ' + got.status + '）。');
+        const buf = Buffer.from(await got.arrayBuffer());
+        return (await postFile(d.r, buf, d.n, d.m)).text;
+      } finally {
+        try { await gcs('DELETE', objUrl(d.o)); } catch (e) {}
+      }
+    }
     case 'chatwork_upload_link': {
       needRoom(a);
       const room = await api('GET', '/rooms/' + a.room_id);
@@ -462,11 +567,11 @@ async function handle(msg, ctx) {
       return { jsonrpc: '2.0', id, result: {
         protocolVersion: SUPPORTED.includes(v) ? v : SUPPORTED[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'chatwork', version: '2.1.2' }
+        serverInfo: { name: 'chatwork', version: '2.2.0' }
       } };
     }
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
-    if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
+    if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: UPLOAD_BUCKET ? TOOLS : TOOLS.filter(t => !/^chatwork_upload_(start|finish)$/.test(t.name)) } };
     if (method === 'tools/call') {
       try {
         const r = await call(params && params.name, params && params.arguments, ctx);
