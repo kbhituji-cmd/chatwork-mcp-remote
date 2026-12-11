@@ -179,10 +179,28 @@ const TOOLS = [
     annotations: WR
   },
   {
+    name: 'chatwork_upload_link',
+    description:
+      '画像・PDFなどのファイルをChatworkに送るための、30分だけ使える送信用リンクを作る（このツール自体は何も送信しない）。' +
+      'チャットに添付された画像や、Mac・スマホにあるファイルを送りたいときは、chatwork_upload_file ではなくこれを使う。' +
+      '返ってきた page_url をユーザーに渡すと、ユーザーがそのページでファイルを選んで送信ボタンを押す（複数ファイル可、本文は最初のファイルに付く）。' +
+      'シェルが使える環境（Claude Codeなど）では、返ってきた curl の例でローカルのファイルを直接送れるが、その場合は事前に「本文・ファイル名・投稿先ルーム名」をユーザーに見せて了承を得てから実行すること。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        room_id: RID,
+        message: { type: 'string', description: '添付と一緒に送る本文（任意）。ページに下書きとして表示され、ユーザーが送信前に直せる' }
+      },
+      required: ['room_id']
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+  },
+  {
     name: 'chatwork_upload_file',
     description:
       '指定したルームにファイルを添付して投稿する（実行した瞬間に送信され、取り消せない）。' +
       'ファイルは file_url（https のダウンロードURL）か、content_base64（ファイルの中身をbase64にしたもの）+ filename のどちらかで渡す。Macのファイルパスは使えない。' +
+      'チャットに添付された画像や手元のファイルを送るときは、これではなく chatwork_upload_link を使う。' +
       '必ず事前に「本文(message)・添付ファイル(ファイル名とサイズ)・投稿先ルーム名」をユーザーに見せて、了承を得てから呼ぶこと。自動実行では使わない。' +
       'ファイルは約10MB（9.9MB）まで。超えるとエラーで送信しない。',
     inputSchema: {
@@ -228,12 +246,56 @@ async function fetchLimited(url, limit, headers) {
   return { buf: Buffer.concat(chunks), res };
 }
 
-const roomType = t => ({ my: 'マイチャット', direct: 'ダイレクト', group: 'グループ' }[t] || t);
+// ---- ファイル投稿（chatwork_upload_file と送信用リンクで共用）----
+async function postFile(roomId, buf, name, message) {
+  if (buf.length === 0) throw new Error('空のファイルは送れません。');
+  if (buf.length > MAX_UPLOAD_BYTES) throw new Error('送信しませんでした: 「' + name + '」は ' + humanSize(buf.length) + ' で、Chatworkのアップロード上限（約10MB）を超えています。');
+  const room = await api('GET', '/rooms/' + roomId);
+  const fd = new FormData();
+  fd.append('file', new Blob([buf]), name);
+  if (message && String(message).trim()) fd.append('message', String(message));
+  const r = await api('POST', '/rooms/' + roomId + '/files', null, fd);
+  return { room: room.name, file_id: r.file_id, text: '「' + room.name + '」(room_id=' + roomId + ') に「' + name + '」(' + humanSize(buf.length) + ') を投稿しました。file_id=' + r.file_id };
+}
+
+// ---- 送信用リンク（署名つき・30分有効）----
+const LINK_TTL = 30 * 60;
+const LINK_KEY = crypto.createHash('sha256').update('upload-link:' + SECRET).digest();
+const b64u = b => Buffer.from(b).toString('base64url');
+function makeLinkToken(roomId, message) {
+  const payload = b64u(JSON.stringify({ r: roomId, m: message || '', e: Math.floor(Date.now() / 1000) + LINK_TTL }));
+  return payload + '.' + b64u(crypto.createHmac('sha256', LINK_KEY).update(payload).digest());
+}
+function readLinkToken(tok) {
+  const [payload, sig] = String(tok || '').split('.');
+  if (!payload || !sig) return null;
+  const want = crypto.createHmac('sha256', LINK_KEY).update(payload).digest();
+  const got = Buffer.from(sig, 'base64url');
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null;
+  let d; try { d = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')); } catch (e) { return null; }
+  if (!Number.isInteger(d.r) || !(d.e > Date.now() / 1000)) return null;
+  return d;
+}
+
+const roomType = t =>({ my: 'マイチャット', direct: 'ダイレクト', group: 'グループ' }[t] || t);
 const needRoom = a => { if (!Number.isInteger(a.room_id)) throw new Error('room_id（整数）を指定してください。'); };
 
-async function call(name, a) {
+async function call(name, a, ctx) {
   a = a || {};
   switch (name) {
+    case 'chatwork_upload_link': {
+      needRoom(a);
+      const room = await api('GET', '/rooms/' + a.room_id);
+      const url = ctx.baseUrl + '/u/' + makeLinkToken(a.room_id, a.message ? String(a.message) : '');
+      return JSON.stringify({
+        room: room.name,
+        room_id: a.room_id,
+        expires: jst(Math.floor(Date.now() / 1000) + LINK_TTL) + '（日本時間）',
+        page_url: url,
+        note: 'page_url をユーザーに渡す。ユーザーがページでファイルを選んで送信する。リンクは期限まで何回でも使えるので、他人に見せないよう伝える。',
+        curl_example: "curl -sS --data-binary @'/path/to/file.pdf' -H 'X-Filename: <URLエンコードしたファイル名>' -H 'X-Message: <URLエンコードした本文（任意・最初の1件だけ）>' '" + url + "'"
+      }, null, 1);
+    }
     case 'chatwork_rooms': {
       const rooms = await api('GET', '/rooms');
       return JSON.stringify(rooms.map(r => ({
@@ -370,14 +432,7 @@ async function call(name, a) {
         buf = Buffer.from(String(a.content_base64).replace(/^data:[^,]*,/, ''), 'base64');
         name = safeName(a.filename);
       }
-      if (buf.length === 0) throw new Error('空のファイルは送れません。');
-      if (buf.length > MAX_UPLOAD_BYTES) throw new Error('送信しませんでした: 「' + name + '」は ' + humanSize(buf.length) + ' で、Chatworkのアップロード上限（約10MB）を超えています。');
-      const room = await api('GET', '/rooms/' + a.room_id);
-      const fd = new FormData();
-      fd.append('file', new Blob([buf]), name);
-      if (a.message && String(a.message).trim()) fd.append('message', String(a.message));
-      const r = await api('POST', '/rooms/' + a.room_id + '/files', null, fd);
-      return '「' + room.name + '」(room_id=' + a.room_id + ') に「' + name + '」(' + humanSize(buf.length) + ') を投稿しました。file_id=' + r.file_id;
+      return (await postFile(a.room_id, buf, name, a.message)).text;
     }
   }
   throw new Error('unknown tool: ' + name);
@@ -386,7 +441,7 @@ async function call(name, a) {
 // ---- MCP（JSON-RPC）----
 const SUPPORTED = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
-async function handle(msg) {
+async function handle(msg, ctx) {
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
   const { id, method, params } = msg;
   if (id === undefined || id === null) return null; // 通知には返事をしない
@@ -396,14 +451,14 @@ async function handle(msg) {
       return { jsonrpc: '2.0', id, result: {
         protocolVersion: SUPPORTED.includes(v) ? v : SUPPORTED[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'chatwork', version: '2.0.0' }
+        serverInfo: { name: 'chatwork', version: '2.1.0' }
       } };
     }
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
     if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
     if (method === 'tools/call') {
       try {
-        const r = await call(params && params.name, params && params.arguments);
+        const r = await call(params && params.name, params && params.arguments, ctx);
         if (r && typeof r === 'object' && r.content) {
           return { jsonrpc: '2.0', id, result: { content: r.content.map(c => (c.type === 'text' ? { type: 'text', text: scrub(c.text) } : c)) } };
         }
@@ -432,12 +487,108 @@ function reply(res, status, body, headers) {
 
 const MAX_BODY = 16 * 1024 * 1024; // base64 のアップロード（10MB → 約13.4MB）が入る大きさ
 
+function baseUrlOf(req) {
+  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/+$/, '');
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || (req.socket.encrypted ? 'https' : 'http');
+  return proto + '://' + req.headers.host;
+}
+
+// 本文を上限つきで読む（上限超えは null）
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let size = 0; let over = false;
+    req.on('data', c => { if (over) return; size += c.length; if (size > limit) { over = true; chunks.length = 0; return; } chunks.push(c); });
+    req.on('end', () => resolve(over ? null : Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function uploadPage(roomName, message, expires) {
+  return `<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>Chatworkに送信</title>
+<style>
+ body{font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif;max-width:560px;margin:0 auto;padding:24px 16px;color:#1f2328;background:#f6f7f9}
+ .card{background:#fff;border-radius:14px;padding:20px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+ h1{font-size:18px;margin:0 0 4px} .room{font-size:20px;font-weight:700;margin:0 0 16px}
+ label{display:block;font-size:13px;color:#59636e;margin:14px 0 6px}
+ textarea{width:100%;box-sizing:border-box;min-height:90px;font:inherit;padding:10px;border:1px solid #d0d7de;border-radius:10px}
+ input[type=file]{width:100%;padding:12px;box-sizing:border-box;border:2px dashed #d0d7de;border-radius:10px;background:#fafbfc}
+ button{margin-top:18px;width:100%;padding:14px;font-size:16px;font-weight:700;border:0;border-radius:10px;background:#d9382a;color:#fff}
+ button:disabled{opacity:.5} .note{font-size:12px;color:#59636e;margin-top:12px} ul{padding-left:18px} .ok{color:#1a7f37} .ng{color:#d1242f}
+</style></head><body><div class="card">
+<h1>Chatworkにファイルを送信</h1>
+<div class="room">送信先：${esc(roomName)}</div>
+<label for="msg">本文（最初のファイルに付きます・空でもOK）</label>
+<textarea id="msg">${esc(message)}</textarea>
+<label for="f">ファイル（複数選択可・1つ約10MBまで）</label>
+<input id="f" type="file" multiple>
+<button id="go">送信する（取り消せません）</button>
+<ul id="log"></ul>
+<div class="note">このページは ${esc(expires)}（日本時間）まで使えます。他の人に見せないでください。</div>
+</div>
+<script>
+const MAX=${MAX_UPLOAD_BYTES};
+const go=document.getElementById('go'),log=document.getElementById('log');
+function line(t,c){const li=document.createElement('li');li.textContent=t;if(c)li.className=c;log.appendChild(li);}
+go.onclick=async()=>{
+  const files=[...document.getElementById('f').files];
+  if(!files.length){alert('ファイルを選んでください');return;}
+  const big=files.filter(f=>f.size>MAX);
+  if(big.length){alert('10MBを超えるファイルがあります: '+big.map(f=>f.name).join(', '));return;}
+  if(!confirm(files.length+'件を送信します。よろしいですか？'))return;
+  go.disabled=true;let msg=document.getElementById('msg').value;
+  for(const f of files){
+    const h={'X-Filename':encodeURIComponent(f.name)};
+    if(msg.trim()){h['X-Message']=encodeURIComponent(msg);}
+    try{const r=await fetch(location.pathname,{method:'POST',headers:h,body:f});const j=await r.json();
+      if(r.ok){line('✓ '+f.name+' を送信しました','ok');msg='';}else line('✗ '+f.name+'：'+(j.error||r.status),'ng');}
+    catch(e){line('✗ '+f.name+'：通信エラー','ng');}
+  }
+  go.disabled=false;
+};
+</script></body></html>`;
+}
+
+function sendHtml(res, status, html) {
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' });
+  res.end(html);
+}
+
+const decodeHeader = v => { try { return decodeURIComponent(String(v || '')); } catch (e) { return String(v || ''); } };
+
+async function handleUpload(req, res, tok) {
+  const d = readLinkToken(tok);
+  if (req.method === 'GET') {
+    if (!d) return sendHtml(res, 410, '<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><p style="font-family:sans-serif;padding:24px">このリンクは期限切れか無効です。Claudeにもう一度リンクを作ってもらってください。</p>');
+    try {
+      const room = await api('GET', '/rooms/' + d.r);
+      return sendHtml(res, 200, uploadPage(room.name, d.m, jst(d.e)));
+    } catch (e) { return sendHtml(res, 502, '<!DOCTYPE html><meta charset="utf-8"><p>' + esc(scrub(e.message)) + '</p>'); }
+  }
+  if (req.method !== 'POST') return reply(res, 405, undefined, { Allow: 'GET, POST' });
+  if (!d) return reply(res, 410, { error: 'このリンクは期限切れか無効です' });
+  const buf = await readBody(req, MAX_UPLOAD_BYTES);
+  if (buf === null) return reply(res, 413, { error: 'ファイルが大きすぎます（Chatworkの上限は約10MB）' });
+  const name = safeName(decodeHeader(req.headers['x-filename']) || 'file');
+  const message = decodeHeader(req.headers['x-message']);
+  try {
+    const r = await postFile(d.r, buf, name, message);
+    console.log('upload-link: posted file to room ' + d.r);
+    return reply(res, 200, { ok: true, room: r.room, file_id: r.file_id, message: r.text });
+  } catch (e) { return reply(res, 400, { error: scrub(e.message) }); }
+}
+
 const server = http.createServer((req, res) => {
   const p = (req.url || '/').split('?')[0];
   if (p === '/healthz') return reply(res, 200, { ok: true });
+  if (p.startsWith('/u/')) return handleUpload(req, res, p.slice(3)).catch(e => reply(res, 500, { error: scrub(e.message) }));
   if (!pathOk(p)) return reply(res, 404, { error: 'not found' });
   if (req.method === 'GET' || req.method === 'DELETE') return reply(res, 405, undefined, { Allow: 'POST' });
   if (req.method !== 'POST') return reply(res, 405, undefined, { Allow: 'POST' });
+  const ctx = { baseUrl: baseUrlOf(req) };
 
   const chunks = []; let size = 0; let aborted = false;
   req.on('data', c => {
@@ -451,10 +602,10 @@ const server = http.createServer((req, res) => {
     try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
     catch (e) { return reply(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
     if (Array.isArray(body)) {
-      const out = (await Promise.all(body.map(handle))).filter(Boolean);
+      const out = (await Promise.all(body.map(m => handle(m, ctx)))).filter(Boolean);
       return out.length ? reply(res, 200, out) : reply(res, 202);
     }
-    const out = await handle(body);
+    const out = await handle(body, ctx);
     return out ? reply(res, 200, out) : reply(res, 202);
   });
 });

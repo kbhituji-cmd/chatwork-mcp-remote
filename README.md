@@ -16,12 +16,14 @@ Mac用のローカルMCP（`terao-mac-kihon` の `chatwork`）をクラウド版
 | chatwork_add_task | タスク追加（了承後のみ） |
 | chatwork_post_mychat | マイチャットへ投稿 |
 | chatwork_post_message | ルームへ投稿（了承後のみ） |
-| chatwork_upload_file | ファイル添付投稿（了承後のみ。https URL か base64 で渡す） |
+| chatwork_upload_link | 画像・PDFなどを送るための送信用リンク（30分有効）を作る。ページでファイルを選んで送信。Claude Codeからは curl で直接送れる |
+| chatwork_upload_file | ファイル添付投稿（了承後のみ。https URL か base64 で渡す。小さいファイル向け） |
 
 ### ローカル版との違い
 - トークンはキーチェーンではなく Secret Manager から読む
 - Macのファイルに触れないので、
   - `chatwork_file_download` の `save_dir` は無し。PDFなどは一時URLを返す。heic変換・画像縮小も無し
+  - ファイル送信は `chatwork_upload_link` の送信用リンクで行う（`/u/<署名つきトークン>`。30分で期限切れ。誰でも開けるので他人に見せない）
   - `chatwork_upload_file` は `file_path` の代わりに `file_url`（https）か `content_base64` + `filename`
 - 編集・削除・タスク完了などのツールは、ローカル版と同じく作っていない
 
